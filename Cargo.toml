@@ -1,0 +1,17 @@
+[package]
+name = "hight-kcmvp"
+version = "0.1.0"
+edition = "2021"
+description = "HIGHT-128 (ISO/IEC 18033-3) with ECB/CBC/CTR/OFB/CFB modes — KCAVP-validated"
+license = "MIT"
+repository = "https://github.com/jimbo111/hight-kcmvp"
+readme = "README.md"
+keywords = ["hight", "crypto", "kcmvp", "kcavp", "korean-cipher"]
+categories = ["cryptography", "no-std"]
+
+[lib]
+name = "hight_kcmvp"
+path = "src/lib.rs"
+
+[dependencies]
+zeroize = { version = "1.8", features = ["derive"] }
