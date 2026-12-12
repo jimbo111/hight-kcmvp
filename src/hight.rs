@@ -296,16 +296,39 @@ pub fn hight_cbc_decrypt_pkcs7(
         for i in 0..BLK { out.push(dec[i] ^ prev[i]); }
         prev = blk;
     }
-    // PKCS#7 unpad
-    let pad = *out.last().unwrap() as usize;
-    if pad == 0 || pad > BLK || out.len() < pad {
-        return Err("HIGHT-CBC: 잘못된 PKCS#7 패딩 길이");
-    }
-    if !out[out.len()-pad..].iter().all(|&b| b as usize == pad) {
-        return Err("HIGHT-CBC: PKCS#7 패딩 검증 실패");
-    }
-    out.truncate(out.len() - pad);
+    let unpadded_len = pkcs7_unpad_constant_time(&out)?;
+    out.truncate(unpadded_len);
     Ok(out)
+}
+
+/// PKCS#7 unpad check for the 8-byte block, mirroring the 16-byte helper in
+/// `core::aes`: always scans the whole last block, accumulates range and
+/// byte mismatches into one value, branches once, and reports one error for
+/// every failure cause. `data` must be a non-empty multiple of `BLK`.
+fn pkcs7_unpad_constant_time(data: &[u8]) -> Result<usize, &'static str> {
+    let n = data.len();
+    debug_assert!(n >= BLK);
+    let last = data[n - 1];
+
+    // 1 <= last <= BLK, as a 0/1 flag.
+    let range_ok = ((last >= 1) as u8) & ((last <= BLK as u8) as u8);
+
+    // Position i is inside the padding iff i + last >= BLK. If `last` is out
+    // of range every position counts, and range_ok rejects anyway.
+    let mut diff: u8 = 0;
+    for i in 0..BLK {
+        let in_padding = ((i as u32) + (last as u32) >= BLK as u32) as u8;
+        let mask = 0u8.wrapping_sub(in_padding);
+        diff |= mask & (data[n - BLK + i] ^ last);
+    }
+
+    // black_box keeps the two failure causes folded into a single branch.
+    let bad = core::hint::black_box(diff | (range_ok ^ 1));
+    if bad == 0 {
+        Ok(n - last as usize)
+    } else {
+        Err("HIGHT-CBC: PKCS#7 패딩 검증 실패")
+    }
 }
 
 /// CBC no-padding (KCAVP 정렬 입력 전용).
@@ -746,5 +769,39 @@ mod tests {
         let ct = cipher.cfb1_encrypt(&pt_bits, bit_count, &iv).unwrap();
         let dec = cipher.cfb1_decrypt(&ct, bit_count, &iv).unwrap();
         assert_eq!(dec, &pt_bits[..]);
+    }
+
+
+    // --- 2026-12 review regressions ---
+
+    #[test]
+    fn cbc_unpad_failures_are_indistinguishable() {
+        let key = HightKey128::new(&[0x42; 16]);
+        let iv = [0x24u8; 8];
+        // Last plaintext byte 0x00 (pad length out of range) vs. 0x03 with a
+        // wrong preceding byte (pad bytes mismatch) vs. 0x09 (> block size).
+        let bad_len = key.cbc_encrypt_nopad(&[1, 2, 3, 4, 5, 6, 7, 0], &iv).unwrap();
+        let bad_byte = key.cbc_encrypt_nopad(&[1, 2, 3, 4, 5, 3, 1, 3], &iv).unwrap();
+        let too_big = key.cbc_encrypt_nopad(&[9; 8], &iv).unwrap();
+        let e1 = key.cbc_decrypt(&bad_len, &iv).unwrap_err();
+        let e2 = key.cbc_decrypt(&bad_byte, &iv).unwrap_err();
+        let e3 = key.cbc_decrypt(&too_big, &iv).unwrap_err();
+        assert_eq!(e1, e2);
+        assert_eq!(e1, e3);
+
+        // Every valid pad length still round-trips, and a full pad block is accepted.
+        for len in 0..=24usize {
+            let pt: Vec<u8> = (0..len as u8).collect();
+            let ct = key.cbc_encrypt(&pt, &iv);
+            assert_eq!(key.cbc_decrypt(&ct, &iv).unwrap(), pt);
+        }
+        // Each pad length 1..=8 with one corrupted pad byte is rejected.
+        for pad in 2..=8usize {
+            let mut blk = [0xEEu8; 8];
+            for b in blk[8 - pad..].iter_mut() { *b = pad as u8; }
+            blk[8 - pad] ^= 0x80;
+            let ct = key.cbc_encrypt_nopad(&blk, &iv).unwrap();
+            assert_eq!(key.cbc_decrypt(&ct, &iv).unwrap_err(), e1);
+        }
     }
 }
