@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/jimbo111/hight-kcmvp"
 readme = "README.md"
 keywords = ["hight", "crypto", "kcmvp", "kcavp", "korean-cipher"]
-categories = ["cryptography", "no-std"]
+categories = ["cryptography"]
 
 [lib]
 name = "hight_kcmvp"

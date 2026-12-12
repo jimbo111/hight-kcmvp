@@ -1,12 +1,14 @@
-//! 국산 알고리즘 HIGHT-128 (ISO/IEC 18033-3 §6.3 / TTAS.KO-12.0040 / draft-kisa-hight-00)
+//! 국산 알고리즘 HIGHT-128 (ISO/IEC 18033-3 / TTAS.KO-12.0040 / draft-kisa-hight-00)
 //!
 //! - 블록: **64 비트 (8 바이트)** ← AES/ARIA/SEED/LEA(16바이트)와 차이
 //! - 키: 128 비트, 라운드: 32 (generalized Feistel + ARX)
 //! - 보조 함수 F0(x) = ROL(x,1) ^ ROL(x,2) ^ ROL(x,7), F1(x) = ROL(x,3) ^ ROL(x,4) ^ ROL(x,6)
-//! - 키 인덱싱: K[0] = LSB (즉, hex "00 11 ... FF" 에서 K[0]=0xFF, K[15]=0x00)
+//! - Key indexing: K[0] is the first byte of the key array, with no byte reversal
+//!   (hex "00 11 ... FF" gives K[0]=0x00, K[15]=0xFF). This is the KCAVP convention.
 //! - 8 whitening key WK[0..7], 128 subkey SK[0..127] (LFSR-derived δ)
 //!
-//! ⚠️ **GCM 금지** — SP 800-38D §5.2.1.1: GCM 은 128bit 블록 전용. 64bit 블록은 birthday bound (Sweet32).
+//! ⚠️ **No GCM** — SP 800-38D §5.1 requires a 128-bit block cipher. A 64-bit block also has a
+//! birthday bound of about 2^32 blocks per key in every mode (Sweet32).
 //! ⚠️ **CFB 변종** — segment ∈ {1, 8, 32, 64} (CFB128 부재 — 8바이트 블록 한계).
 //!
 //! 8-byte 블록이라 AES generic mode helper 재사용 불가 → HIGHT 전용 mode wrapper 작성.
