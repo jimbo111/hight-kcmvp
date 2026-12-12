@@ -85,9 +85,11 @@ pub struct HightKey128 {
 impl HightKey128 {
     /// 16바이트 키. K[0] = 첫 array byte (KCAVP `.req` 의 KEY hex 좌측 첫 byte).
     pub fn new(key: &[u8; 16]) -> Self {
-        let k = *key;  // no reverse — KCAVP/DenseLance/OpenSoC convention
+        // no reverse — KCAVP/DenseLance/OpenSoC convention.
+        // Borrowed, not copied: no extra master-key copy on the stack.
+        let k = key;
 
-        let wk = [
+        let mut wk = [
             k[12], k[13], k[14], k[15],  // WK0..WK3 (initial)
             k[0],  k[1],  k[2],  k[3],   // WK4..WK7 (final)
         ];
@@ -104,7 +106,11 @@ impl HightKey128 {
             }
         }
 
-        HightKey128 { wk, sk }
+        let key = HightKey128 { wk, sk };
+        // WK is raw key bytes and SK = K + public delta: wipe the local copies.
+        wk.zeroize();
+        sk.zeroize();
+        key
     }
 
     /// 64bit 블록 암호화. P[0] = 첫 array byte (KCAVP convention, no reverse).
