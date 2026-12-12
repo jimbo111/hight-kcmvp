@@ -259,8 +259,12 @@ pub fn hight_ecb_process(
     }
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks_exact(BLK) {
-        let blk: [u8; BLK] = chunk.try_into().unwrap();
-        out.extend_from_slice(&cipher(&blk));
+        let mut blk: [u8; BLK] = chunk.try_into().unwrap();
+        let mut o = cipher(&blk);
+        out.extend_from_slice(&o);
+        // One of the two is plaintext, depending on direction.
+        blk.zeroize();
+        o.zeroize();
     }
     Ok(out)
 }
@@ -272,17 +276,22 @@ pub fn hight_cbc_encrypt_pkcs7(
     pt: &[u8],
 ) -> Vec<u8> {
     let pad_len = BLK - (pt.len() % BLK);
-    let mut padded = pt.to_vec();
+    // Sized up front: growing a `pt.to_vec()` would reallocate and free the
+    // first plaintext copy unwiped.
+    let mut padded = Vec::with_capacity(pt.len() + pad_len);
+    padded.extend_from_slice(pt);
     padded.extend(std::iter::repeat(pad_len as u8).take(pad_len));
     let mut prev = *iv;
     let mut out = Vec::with_capacity(padded.len());
+    let mut blk = [0u8; BLK];
     for chunk in padded.chunks_exact(BLK) {
-        let mut blk = [0u8; BLK];
         for i in 0..BLK { blk[i] = chunk[i] ^ prev[i]; }
         let ct = key.encrypt_block(&blk);
         out.extend_from_slice(&ct);
         prev = ct;
     }
+    blk.zeroize();
+    padded.zeroize();
     out
 }
 
@@ -298,11 +307,18 @@ pub fn hight_cbc_decrypt_pkcs7(
     let mut out = Vec::with_capacity(ct.len());
     for chunk in ct.chunks_exact(BLK) {
         let blk: [u8; BLK] = chunk.try_into().unwrap();
-        let dec = key.decrypt_block(&blk);
+        let mut dec = key.decrypt_block(&blk);
         for i in 0..BLK { out.push(dec[i] ^ prev[i]); }
+        dec.zeroize();
         prev = blk;
     }
-    let unpadded_len = pkcs7_unpad_constant_time(&out)?;
+    let unpadded_len = match pkcs7_unpad_constant_time(&out) {
+        Ok(len) => len,
+        Err(e) => {
+            out.zeroize(); // decrypted data must not outlive a rejected message
+            return Err(e);
+        }
+    };
     out.truncate(unpadded_len);
     Ok(out)
 }
@@ -348,13 +364,14 @@ pub fn hight_cbc_encrypt_nopad(
     }
     let mut prev = *iv;
     let mut out = Vec::with_capacity(pt.len());
+    let mut blk = [0u8; BLK];
     for chunk in pt.chunks_exact(BLK) {
-        let mut blk = [0u8; BLK];
         for i in 0..BLK { blk[i] = chunk[i] ^ prev[i]; }
         let ct = key.encrypt_block(&blk);
         out.extend_from_slice(&ct);
         prev = ct;
     }
+    blk.zeroize();
     Ok(out)
 }
 
@@ -370,8 +387,9 @@ pub fn hight_cbc_decrypt_nopad(
     let mut out = Vec::with_capacity(ct.len());
     for chunk in ct.chunks_exact(BLK) {
         let blk: [u8; BLK] = chunk.try_into().unwrap();
-        let dec = key.decrypt_block(&blk);
+        let mut dec = key.decrypt_block(&blk);
         for i in 0..BLK { out.push(dec[i] ^ prev[i]); }
+        dec.zeroize();
         prev = blk;
     }
     Ok(out)
@@ -386,10 +404,11 @@ pub fn hight_ctr_crypt(
     let mut counter = u64::from_be_bytes(*init_counter);
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(BLK) {
-        let ks = key.encrypt_block(&counter.to_be_bytes());
+        let mut ks = key.encrypt_block(&counter.to_be_bytes());
         for (i, &b) in chunk.iter().enumerate() {
             out.push(b ^ ks[i]);
         }
+        ks.zeroize();
         counter = counter.wrapping_add(1);
     }
     out
@@ -409,6 +428,7 @@ pub fn hight_ofb_crypt(
             out.push(b ^ state[i]);
         }
     }
+    state.zeroize(); // last keystream block
     out
 }
 
@@ -431,20 +451,25 @@ pub fn hight_cfb_segment_crypt(
     let mut state = *iv;
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks_exact(seg_bytes) {
-        let ks = key.encrypt_block(&state);
-        let mut seg_ct = vec![0u8; seg_bytes];
+        let mut ks = key.encrypt_block(&state);
+        // Stack buffer, wiped below (was an unwiped heap allocation per
+        // segment; on decrypt it holds plaintext).
+        let mut seg_ct = [0u8; BLK];
         for i in 0..seg_bytes { seg_ct[i] = chunk[i] ^ ks[i]; }
+        ks.zeroize();
 
         // state 업데이트: 좌측 (BLK - seg_bytes) 바이트는 이전 state 의 우측에서 가져오고,
         //                우측 seg_bytes 는 segment_ct (encrypt) 또는 segment_pt (decrypt)
-        let feedback = if encrypt { &seg_ct[..] } else { chunk };
+        let feedback = if encrypt { &seg_ct[..seg_bytes] } else { chunk };
         let mut new_state = [0u8; BLK];
         new_state[..BLK - seg_bytes].copy_from_slice(&state[seg_bytes..]);
         new_state[BLK - seg_bytes..].copy_from_slice(feedback);
         state = new_state;
 
-        out.extend_from_slice(&seg_ct);
+        out.extend_from_slice(&seg_ct[..seg_bytes]);
+        seg_ct.zeroize();
     }
+    state.zeroize();
     Ok(out)
 }
 
@@ -463,8 +488,9 @@ pub fn hight_cfb1_crypt(
     let nbytes = (bit_count + 7) / 8;
     let mut out = vec![0u8; nbytes];
     for i in 0..bit_count {
-        let ks_block = key.encrypt_block(&state_u64.to_be_bytes());
+        let mut ks_block = key.encrypt_block(&state_u64.to_be_bytes());
         let ks_msb = (ks_block[0] >> 7) & 1;
+        ks_block.zeroize();
         let pt_bit = (input_packed[i / 8] >> (7 - (i % 8))) & 1;
         let ct_bit = pt_bit ^ ks_msb;
         // Branch-free: on decrypt this bit is plaintext.
@@ -836,4 +862,5 @@ mod tests {
             }
         }
     }
+
 }
