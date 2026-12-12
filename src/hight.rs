@@ -461,9 +461,8 @@ pub fn hight_cfb1_crypt(
         let ks_msb = (ks_block[0] >> 7) & 1;
         let pt_bit = (input_packed[i / 8] >> (7 - (i % 8))) & 1;
         let ct_bit = pt_bit ^ ks_msb;
-        if ct_bit == 1 {
-            out[i / 8] |= 1 << (7 - (i % 8));
-        }
+        // Branch-free: on decrypt this bit is plaintext.
+        out[i / 8] |= ct_bit << (7 - (i % 8));
         let feedback = if encrypt { ct_bit } else { pt_bit };
         state_u64 = ((state_u64 << 1) | feedback as u64) & 0xFFFFFFFFFFFFFFFFu64;
     }
@@ -802,6 +801,33 @@ mod tests {
             blk[8 - pad] ^= 0x80;
             let ct = key.cbc_encrypt_nopad(&blk, &iv).unwrap();
             assert_eq!(key.cbc_decrypt(&ct, &iv).unwrap_err(), e1);
+        }
+    }
+
+
+    #[test]
+    fn cfb1_bit_packing_matches_reference() {
+        // Pins the branch-free bit write: bit-serial CFB1 against a
+        // straightforward per-bit reference, for encrypt and decrypt.
+        let key = HightKey128::new(&[0x13; 16]);
+        let iv = [0x9Cu8; 8];
+        let pt = [0xB4u8, 0x55, 0x00, 0xFF, 0x81];
+        for bit_count in [0usize, 1, 7, 8, 9, 39, 40] {
+            let mut state = u64::from_be_bytes(iv);
+            let mut expect = vec![0u8; bit_count.div_ceil(8)];
+            for i in 0..bit_count {
+                let ks = key.encrypt_block(&state.to_be_bytes())[0] >> 7;
+                let p = (pt[i / 8] >> (7 - i % 8)) & 1;
+                let c = p ^ ks;
+                expect[i / 8] |= c << (7 - i % 8);
+                state = (state << 1) | c as u64;
+            }
+            let ct = key.cfb1_encrypt(&pt, bit_count, &iv).unwrap();
+            assert_eq!(ct, expect, "bit_count={bit_count}");
+            let back = key.cfb1_decrypt(&ct, bit_count, &iv).unwrap();
+            for i in 0..bit_count {
+                assert_eq!((back[i / 8] >> (7 - i % 8)) & 1, (pt[i / 8] >> (7 - i % 8)) & 1);
+            }
         }
     }
 }
